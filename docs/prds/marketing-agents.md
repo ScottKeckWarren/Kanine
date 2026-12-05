@@ -149,14 +149,11 @@ smaller start is **Strategist + Social**.
 - **FR-4** Agents can post structured messages: plain text, task cards, approval cards,
   and reports (markdown).
 - **FR-5** A human can reply to an agent in a thread, and the reply wakes that agent.
-- **FR-6** ❓ **Client surface.** Options:
-  - (a) A new TUI view in Kanine (fits the project, but approving from a phone is hard).
-  - (b) A small local web UI served by the supervisor (works on a phone over Tailscale
-    or similar).
-  - (c) Bridge to an existing chat (Slack/Discord) and treat Kanine as the engine.
-  - **Recommendation:** the engine and storage go in Kanine, with a CLI/TUI client
-    first. Design the HTTP API so (b) or (c) can be added without rework, because
-    mobile approval is likely to matter a lot in practice.
+- **FR-6** **Client surface: Discord (decided).** Kanine is the engine and holds the
+  data; a private Discord server is the interface humans use, on desktop and phone.
+  Agents run no chat of their own. See §8.6 for how the bridge works. The SQLite store
+  stays the source of truth, so a TUI or web client can be added later without
+  rework.
 
 ### 7.2 Notification loop
 
@@ -299,7 +296,7 @@ commands. Many of those commands are written to "walk Scott through" decisions
 interactively. ❓ They'll need a non-interactive mode where the "ask Scott" points become
 chat messages or approval requests. Decide whether to adapt each command or wrap them.
 
-### 8.5 Configuration sketch
+### 8.5 Configuration sketch (agents)
 
 ```yaml
 # .kanine/agents.yaml (illustrative)
@@ -324,6 +321,118 @@ agents:
     grants: []   # managed from chat, stored in the DB, not here
 ```
 
+### 8.6 Discord bridge
+
+The bridge is a Kanine subsystem that keeps a private Discord server and Kanine's store
+in step, in both directions.
+
+**Connection.** A Discord bot (one application, one bot token) connects outbound over
+the Discord **Gateway** (a WebSocket) from inside the Kanine process. Button clicks and
+slash commands also arrive over the Gateway when no Interactions Endpoint URL is set.
+So **no public URL, open port, or TLS certificate is needed**, and it works from a
+laptop. Candidate library: **DiscordPHP** (`team-reflex/discord-php`), which is built
+on ReactPHP and can share the supervisor's event loop.
+❓ Check its `react/*` version constraints against Kanine's `react/http ^1.11` before
+committing to it. The fallback is a thin Gateway client of our own on `ratchet/pawl`
+plus Guzzle for REST.
+
+**Source of truth.** Kanine's SQLite store, not Discord. Every Discord message the
+bridge cares about is mirrored in, with a `discord_message_id ↔ message_id` mapping.
+If Discord is down, agents keep working and queue their posts; nothing is lost.
+
+**Mapping:**
+
+| Kanine concept | Discord |
+|---|---|
+| Room | One private Discord server (guild) |
+| Channel | Text channel (`#general`, `#social`, `#approvals`, ...), created by `kanine discord:setup` |
+| Thread | Discord thread (one per task and per approval request) |
+| Agent posting | A **channel webhook** with the agent's name and avatar set per message, so each agent looks like its own member without one bot per agent. Messages carry a small "🤖 agent" footer (FR-3). |
+| `@social` mention | A Discord **role** per agent (`@Social`), or plain-text `@social` parsed by the bridge. ❓ Roles autocomplete on a phone, which is nicer. |
+| Approval card | An **embed** (preview, target, timing, reason, untrusted-source flag) with buttons **Approve / Edit / Reject / Snooze** |
+| Approve with edits | A **modal** pre-filled with the draft; submit = approve the edited version |
+| Reject with reason | A modal with one text field; the reason goes back to the agent |
+| Commands | **Slash commands:** `/grant`, `/revoke`, `/grants`, `/pause-all`, `/resume`, `/run <routine>`, `/task new`, `/budget` |
+| Notifications to humans | Discord's own push notifications; approvals @mention the approver |
+
+**Flow: human message → agent.**
+`MESSAGE_CREATE` on the Gateway → the bridge ignores its own and webhook messages →
+stores the message → emits a `chat.message` / `chat.mention` event into the
+notification loop (§7.2) → the agent wakes → replies through `post_message` → the bridge
+posts it through that agent's webhook.
+
+**Flow: approval.**
+The agent calls `request_approval` → Kanine stores the request → the bridge posts the
+card in `#approvals` and the task thread → a human clicks **Approve** → the bridge
+**acknowledges within 3 seconds** (Discord's hard limit; it uses a deferred response) →
+checks the clicker's Discord user ID against the approver allowlist → records the
+decision → the gate runs the action → the bridge edits the card to show the result and
+link. Buttons are disabled once a decision is made, so a double click can't run an
+action twice. The gate also refuses a second execution of the same request.
+
+**Security.**
+- Discord user ID → Kanine human mapping, plus an **approver allowlist** in config. Only
+  listed IDs can approve, grant, or pause. Anyone else's click gets a private
+  "not allowed" reply.
+- The bot gets the fewest permissions it needs (send/manage messages, manage webhooks,
+  create threads), in one private server only. It ignores DMs and other servers.
+- The bot token lives where the GitHub token does (gitignored `kanine.local.yaml` or an
+  env var), never in logs.
+- Approving from Discord means a compromised Discord account can approve posts. Require
+  2FA on approver accounts. ❓ For `irreversible` actions, require a second step
+  (type the word "confirm" in the modal)?
+- Text posted in Discord by humans is trusted input. Content agents fetched from
+  outside (comments, DMs, web pages) stays flagged as untrusted when it's shown in
+  Discord.
+
+**Discord limits the design has to respect.**
+- Messages max 2,000 characters; embed descriptions 4,096; modal text fields 4,000.
+  Long drafts (a blog outline, a week of LinkedIn posts) are attached as a `.md` file
+  with a short summary in the message. A weekly batch gets **one approval card for the
+  batch**, with per-item reject in a follow-up, to keep approval fatigue down.
+- Rate limits per channel and per webhook; the bridge queues outgoing posts and
+  respects `429 retry_after`. Agents never call Discord directly.
+- Reading message text needs the **Message Content** privileged intent. It's a toggle
+  in the developer portal for bots in fewer than 100 servers, so no review is needed.
+- Gateway reconnects and session resumes are normal. After a reconnect the bridge
+  re-reads recent messages in each mapped channel so nothing posted during the gap is
+  missed.
+
+**Privacy trade-off.** Everything shown in Discord is stored on Discord's servers. Lead
+contact details and customer data stay in Kanine; Discord shows a summary and a
+reference (e.g. "12 new leads, see `kanine leads`"), not the raw records. ❓ Agree?
+
+**Configuration sketch:**
+
+```yaml
+# .kanine/kanine.yaml (illustrative)
+discord:
+  guild_id: "123456789012345678"
+  token_env: DISCORD_BOT_TOKEN
+  channels:            # filled in by `kanine discord:setup`
+    general: "..."
+    approvals: "..."
+    social: "..."
+  approvers:
+    - discord_user_id: "..."   # Scott
+      name: scott
+```
+
+**Work involved (rough breakdown):**
+
+1. Discord app + bot setup and docs; `kanine discord:setup` (creates channels, webhooks,
+   agent roles, slash commands; idempotent).
+2. Gateway connection on the shared ReactPHP loop, with reconnect/resume and a health
+   status.
+3. Inbound mirroring: messages, threads, and mentions → store → loop events.
+4. Outbound posting: an outbox queue, per-agent webhooks, rate-limit handling, long
+   content → attachments.
+5. Approval cards: embeds, buttons, modals, deferred acks, approver checks, and card
+   updates after execution.
+6. Slash commands for grants, pause, routines, tasks, and budget.
+7. Tests: the bridge sits behind an interface, so unit tests use a fake Discord client;
+   one opt-in integration test runs against a private test server.
+
 ---
 
 ## 9. Non-Functional Requirements
@@ -338,7 +447,8 @@ agents:
   scheduler survives restarts.
 - **Cost:** Per-agent daily budgets; batching (FR-9) to avoid wake storms.
 - **Latency:** A mention wakes the agent within ~30s (after debounce).
-- **Privacy:** Lead and customer data stays local; agents don't post it in public channels.
+- **Privacy:** Lead and customer data stays local; Discord gets summaries and
+  references, never raw records (§8.6).
 
 ---
 
@@ -346,13 +456,12 @@ agents:
 
 | Phase | Scope | Proves |
 |---|---|---|
-| **M0 — Chat core** | SQLite store, channels/threads/messages, CLI client (`kanine chat`), humans only. | Storage + API shape. |
+| **M0 — Chat core + Discord bridge** | SQLite store, channels/threads/messages, Discord bot on the shared loop, `discord:setup`, two-way mirroring. Humans only. | Storage, bridge, and API shape. |
 | **M1 — One agent, on demand** | Agent config, mention → wake → reply via tools. Strategist only. | Wake loop, tool contract. |
 | **M2 — Routines** | Scheduler, catch-up rules, routine output to channels. Strategist morning brief + Social daily lists (all `internal`, no gating needed yet). | Daily value with zero public risk. |
-| **M3 — Approval gate** | Risk classes, approval requests, approve/edit/reject, gated execution of one public tool (e.g. schedule a LinkedIn post via Zernio). | Human-in-the-loop end to end. |
+| **M3 — Approval gate** | Risk classes, approval cards with Discord buttons/modals, approve/edit/reject, gated execution of one public tool (e.g. schedule a LinkedIn post via Zernio). | Human-in-the-loop end to end. |
 | **M4 — Tasks + more agents** | Tasks, agent-to-agent handoff with hop limits, Content/Video/Growth/Analyst agents. | Multi-agent collaboration. |
 | **M5 — Autonomy grants** | Grants, caps, auto-revoke, audit views. | Safe automation. |
-| **M6 — Mobile/remote approvals** | Web UI or Slack/Discord bridge. | Approving from anywhere. |
 
 ---
 
@@ -387,8 +496,9 @@ agents:
    (from "GitHub Issues Kanban for coding agents" toward "agent operations platform").
 2. **"JavaScript loop":** ReactPHP event loop (same style, already in Kanine), or an
    actual Node.js process?
-3. **Chat client for v1:** TUI/CLI, local web UI, or Slack/Discord bridge? How much
-   does approving from a phone matter on day one?
+3. ~~**Chat client for v1**~~ **Decided: Discord** (§8.6). Remaining Discord questions:
+   agent mentions as roles or plain text; an extra confirm step for `irreversible`
+   actions; and whether summaries-only is the right privacy line for lead data.
 4. **Tasks:** GitHub Issues, local store, or hybrid?
 5. **First agents:** Which one or two give the most value first? (Suggested: Strategist
    morning brief + Social daily lists.)
