@@ -433,6 +433,100 @@ discord:
 7. Tests: the bridge sits behind an interface, so unit tests use a fake Discord client;
    one opt-in integration test runs against a private test server.
 
+### 8.7 Shared bot: one Discord bot, many running Kanine instances
+
+§8.6 assumes one Kanine process owns one bot. This section covers running the bot on
+shared infrastructure so several Kanine CLI instances (laptop + always-on box, one per
+project, or other people's installs) use the same bot.
+
+❓ **Which "many" do we mean?**
+- **(A) Mine:** Scott's own instances, all in one Discord server.
+- **(B) Other people's:** OSS users connect their Kanine to a bot we host, without
+  making their own Discord app. That makes this a hosted multi-tenant service, which
+  conflicts with the current non-goals (§3.2) and adds the work listed under "Tenancy"
+  below.
+
+**Why instances can't just share the bot token.** Each Gateway connection made with
+the token receives *every* event, so N instances would each wake agents for the same
+message. All instances would also share one bot-wide rate limit with no coordination,
+so they'd keep hitting 429s. One process has to own the Discord connection.
+
+**Architecture: a relay (hub) plus instances.**
+
+```
+Discord ⇄ Kanine Relay (shared, holds the bot token) ⇄ Kanine CLI instances (outbound WebSocket)
+```
+
+- **Relay** (`kanine relay`, same codebase, self-hostable): holds the only Gateway
+  connection and the bot token. Receives buttons and slash commands on an **HTTP
+  Interactions endpoint** (it has a public URL, so it can), owns all outgoing posts and
+  rate limiting, and routes events to the instance that owns them.
+- **Instance** (`kanine serve`, as today): connects *out* to the relay over a WebSocket,
+  so instances still need no public port. Keeps its own SQLite store, agents, loop,
+  gate, and approver allowlist. Each instance swaps its in-process Discord client for
+  a relay client behind the same `DiscordTransport` interface, so single-instance
+  direct mode (§8.6) still works unchanged.
+
+**Routing: who owns what.**
+- An instance **claims** Discord resources when it links: a whole server, a
+  **category** of channels (e.g. `Kanine: laptop`), or specific channels. Recommended:
+  one category per instance, so it's visible in Discord which instance you're talking
+  to.
+- Threads belong to the instance that owns their parent channel.
+- Agent mentions route to the instance that runs that agent. The same agent name on
+  two instances in one server is a conflict that `relay:link` refuses.
+- Buttons carry their owner in `custom_id` (`{instance}:{request}`), so a click routes
+  without a lookup.
+- Shared channels (`#approvals` across instances) are possible because cards carry
+  their owner, but each card says which instance it's from.
+
+**Delivery when an instance is offline (laptop asleep).**
+- The relay keeps a **durable per-instance queue** of events with sequence numbers.
+  The instance acks by cursor; on reconnect the relay replays everything after the
+  cursor. Event IDs make replays idempotent.
+- The relay still acknowledges button clicks within Discord's 3 seconds, then tells the
+  clicker privately: "*laptop* is offline; your decision is queued." When the instance
+  comes back it applies the decision only if the request hasn't expired or changed
+  (FR-26, FR-27).
+- Queue retention is limited (e.g. 7 days). After that, the instance is told it missed
+  events and re-reads recent channel history.
+- Outgoing posts go from instance → relay, and the relay queues and rate-limits them
+  across all instances.
+
+**Trust: a compromised relay must not be able to approve things.**
+- Discord **signs** every HTTP interaction (Ed25519, with the app's public key). The relay
+  forwards the *raw* payload, signature, and timestamp, and **the instance verifies
+  Discord's signature itself**, then checks the clicker against *its own* approver
+  allowlist. The instance rejects stale timestamps and repeated interaction IDs.
+  Result: the relay can delay or drop an approval, but it can't forge one.
+- Chat messages arrive over the Gateway and are **not** signed, so the relay could
+  forge them. That's acceptable because chat can only wake agents and create internal
+  work; anything public still needs a signed approval. This is a good reason to keep
+  slash commands that change permissions (`/grant`, `/revoke`) as interactions, never
+  as plain-text commands.
+- Each instance authenticates to the relay with its own key, issued by
+  `kanine relay:link` (device-code style: the CLI shows a code, an admin confirms it in
+  Discord). Keys are revocable per instance.
+- **The bot token never leaves the relay.**
+
+**Privacy.** Everything going to or from Discord passes through the relay. It stores
+only the replay queue and routing tables, drops events once acked, and logs metadata
+only, not message text. Lead data rules from §8.6 still apply.
+
+**Tenancy (only for option B).** Bot install via Discord OAuth2 per server; tenant
+isolation in the queue and routing; per-tenant rate-limit fairness so one noisy install
+can't starve the others; abuse handling; uptime and on-call; and a terms/privacy
+policy, because we'd be processing other people's messages. Recommendation: **build the
+relay self-hostable for (A) first**. Each OSS user can run their own relay (or use
+direct mode), and a hosted version stays a separate later decision.
+
+**Work involved (on top of §8.6):** `DiscordTransport` interface with direct and relay
+implementations; the relay process (Gateway owner, interactions endpoint, routing,
+durable queue, outbox and rate limiter); the instance ↔ relay WebSocket protocol
+(documented in `docs/architecture/`, like `pup-protocol.md`); `relay:link` /
+`relay:unlink`; signature verification in the instance; and hosting for the relay
+(small always-on box with a public HTTPS URL).
+
 ---
 
 ## 9. Non-Functional Requirements
@@ -509,6 +603,8 @@ discord:
 9. **Spend:** Confirm agents can never spend money in v1, even with approval.
 10. **Grant shape:** What's the first thing you'd actually want to hand off fully?
     That tells us what the grant scopes need to express.
+11. **Shared bot (§8.7):** only Scott's own instances (A), or other people's installs
+    too (B)? And does v1 need the relay, or does single-instance direct mode ship first?
 
 ---
 
