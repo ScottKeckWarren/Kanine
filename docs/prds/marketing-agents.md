@@ -1,0 +1,411 @@
+# Kanine Marketing & Strategy Agents — Product Requirements Document
+
+> A shared chat room where humans and agents work together, agents that wake up when
+> something needs them, daily routines that run on their own, and a hard rule that nothing
+> goes public without a human saying yes (unless that human has explicitly said "you don't
+> need to ask me for this").
+
+- **Status:** Draft v0.1 (strawman for discussion)
+- **Owner:** Scott
+- **Builds on:** Kanine supervisor + pup architecture (V0.1–V0.3)
+- **Open questions are marked `❓`.** They need answers before this PRD is broken into issues.
+
+---
+
+## 1. Summary
+
+Kanine already turns GitHub Issues into work that Claude Code "pups" pick up and run.
+That model fits code: a well-scoped issue goes in and a pull request comes out.
+
+Marketing and strategy work doesn't look like that. It's ongoing, it reacts to events
+(a comment arrives, a post goes live, a metric drops), it repeats on a schedule (daily
+engagement lists, weekly social batches), and much of what it produces is **public**:
+posts, replies, emails, published videos.
+
+This PRD adds three things to Kanine:
+
+1. **A chat room.** Humans and agents talk in channels and threads, @mention each other,
+   and hand off work. It's the single place to see what the agents are doing and to tell
+   them what to do.
+2. **Agents with a background notification loop.** Each agent has a role (strategist,
+   content, social, and so on). An event loop running inside the Kanine CLI watches for
+   things the agent should react to (mentions, new tasks, schedule ticks, external
+   events) and wakes the agent to respond, create tasks, or do work.
+3. **Daily scheduled routines plus an approval gate.** Agents run their routines every day.
+   Any action that is public or irreversible is held as an **approval request** until a
+   human approves it, unless the human has granted that agent standing permission for
+   that kind of action.
+
+---
+
+## 2. Problem & Motivation
+
+The marketing work for Unleashed Podcasts / The Steady Pack already runs as a set of
+Claude Code slash commands in `blog.unleashedpodcasts.com/.claude/commands/`:
+`linked-daily`, `shorts-daily`, `substack-daily`, `socials`, `weekly:social`,
+`weekly:shorts`, `generate-leads`, `marketting-next-steps`, `podcast:post-publish`,
+and others.
+
+They work, but:
+
+- **Scott is the scheduler.** Nothing runs unless Scott remembers to start it. Daily
+  routines get skipped.
+- **Scott is the message bus.** Output from one command (a new blog post) has to be
+  carried by hand to the next one (`add-to-social-queues`, `post-publish`).
+- **No shared memory of what happened.** Each session starts cold. Decisions,
+  approvals, and results live in markdown files and Scott's head.
+- **Approval is implicit.** Each command asks for approval in its own way, mid-session,
+  so Scott has to sit there for the session to finish.
+
+The aim is to automate the repetitive parts of the business while keeping a human in
+control of anything the public sees.
+
+---
+
+## 3. Goals & Non-Goals
+
+### 3.1 Goals
+
+1. A persistent chat room with channels and threads where humans and agents post,
+   @mention each other, and see each other's work.
+2. Named agents with defined roles, instructions, tools, and limits.
+3. A background notification loop in the Kanine CLI that wakes the right agent when
+   there's something for it to handle, without a human starting a session.
+4. Scheduled routines per agent (daily, weekly, cron-style).
+5. Agents can create tasks for themselves, for other agents, and for humans.
+6. **Human in the loop by default:** every public or irreversible action needs explicit
+   approval.
+7. **Graduated autonomy:** a human can grant an agent standing permission for a specific
+   kind of action, scoped and revocable, and everything it does under that permission is
+   still logged.
+8. A full audit trail: who asked, what the agent did, who approved, what went out.
+
+### 3.2 Non-Goals (initial releases)
+
+- Not a general-purpose team chat (no Slack replacement, no file sharing beyond what
+  agents need, no voice/video).
+- No multi-tenant or SaaS hosting. It runs on Scott's machine or one small server.
+- Agents don't spend money (ads, paid tools) in v1, even with approval. ❓ Confirm.
+- No autonomous strategy changes. Agents can *propose* changes to the marketing plan,
+  but only humans change it.
+- Not replacing the existing slash commands. Agents should *call* them (see §8.4).
+
+---
+
+## 4. Users
+
+| User | Needs |
+|---|---|
+| **Owner (Scott)** | See what agents are doing, approve or reject public actions quickly (ideally from a phone), grant or revoke autonomy, steer strategy. |
+| **Collaborators** (future) ❓ | Join the chat, approve within their area, assign tasks. Do we need roles and permissions for multiple humans in v1? |
+| **Agents** | Know their role, get woken up for relevant events, read context, act through approved tools, ask humans when blocked. |
+
+---
+
+## 5. Core Concepts
+
+| Concept | Description |
+|---|---|
+| **Room** | The chat space. Contains channels. |
+| **Channel** | A topic stream, e.g. `#general`, `#social`, `#content`, `#approvals`, `#leads`. |
+| **Thread** | Replies attached to a message. Each task and each approval request gets its own thread. |
+| **Member** | A human or an agent. Both post messages and can be @mentioned. |
+| **Agent** | A configured persona: role, system prompt, allowed tools, working directory, schedule, autonomy grants, and budget. Runs Claude Code headlessly when woken. |
+| **Event** | Something that might need an agent's attention: a message, a mention, a task change, a schedule tick, an approval decision, an external webhook. |
+| **Subscription** | The rules for which events wake which agent (e.g. Social Agent wakes on `@social`, anything in `#social`, and new comments on our posts). |
+| **Wake** | One run of an agent in response to one or more events. It gets the events plus context, then responds, creates tasks, or requests approval. |
+| **Routine** | A scheduled job owned by an agent, e.g. "every weekday at 7:40, run `linked-daily` and post the list to `#social`". |
+| **Task** | A unit of work with an owner (agent or human), status, and thread. ❓ Where tasks live; see §7.4. |
+| **Action** | Anything an agent does through a tool. Each action has a **risk class** (§7.5). |
+| **Approval Request** | A proposed public or irreversible action, held until a human approves, edits, or rejects it. |
+| **Autonomy Grant** | Standing permission from a human letting an agent take a specific class of action without asking. Scoped, can expire, and can be revoked. |
+
+---
+
+## 6. Proposed Agent Roster (v1)
+
+A starting set, mapped onto the commands that already exist. ❓ Too many for v1? A
+smaller start is **Strategist + Social**.
+
+| Agent | Responsibility | Existing commands it would drive | Example routines |
+|---|---|---|---|
+| **Strategist** | Owns the marketing plan and priorities; reviews results; proposes what to do next; assigns tasks to other agents. | `marketting-next-steps`, `brainstorm-ideas` | Daily: morning brief in `#general` (yesterday's results, today's plan, pending approvals). Weekly: plan review and re-rank. |
+| **Content** | Blog outlines, titles, reviews, post-publish follow-through. Scott writes the prose. | `draft-post`, `title-brainstorm`, `review-post`, `add-to-social-queues`, `podcast:post-publish` | On new post published: queue social, build pins/shorts plan. |
+| **Social** | Daily engagement lists, post drafts, scheduling (via Zernio), comment replies. | `socials`, `social-post`, `linked-daily`, `shorts-daily`, `substack-daily`, `weekly:social` | Daily: engagement lists, 1 post draft. Weekly: full week of LinkedIn. |
+| **Video** | Shorts scripts, Pocket Cards, take splitting. | `weekly:shorts`, `weekly:pocket-cards`, `shorts-post`, `split-take` | Weekly: pick 7 stubs, build a take. |
+| **Growth / Leads** | Finding and enriching potential customers; outreach drafts. | `find-potential-customers`, `generate-leads` | Daily: N new leads created; outreach drafts for approval. |
+| **Analyst** | Pulls metrics, writes insights, flags anomalies, updates `traffic-experiments.md`. | (new) | Daily: metrics snapshot. Weekly: experiment readout. |
+
+---
+
+## 7. Functional Requirements
+
+### 7.1 Chat room
+
+- **FR-1** Channels, threads, and @mentions (`@social`, `@scott`, `@here`).
+- **FR-2** Messages are persisted and searchable; history survives restarts.
+- **FR-3** Agents post as themselves (name + role badge); humans can tell instantly
+  whether a message is from a human or an agent.
+- **FR-4** Agents can post structured messages: plain text, task cards, approval cards,
+  and reports (markdown).
+- **FR-5** A human can reply to an agent in a thread, and the reply wakes that agent.
+- **FR-6** ❓ **Client surface.** Options:
+  - (a) A new TUI view in Kanine (fits the project, but approving from a phone is hard).
+  - (b) A small local web UI served by the supervisor (works on a phone over Tailscale
+    or similar).
+  - (c) Bridge to an existing chat (Slack/Discord) and treat Kanine as the engine.
+  - **Recommendation:** the engine and storage go in Kanine, with a CLI/TUI client
+    first. Design the HTTP API so (b) or (c) can be added without rework, because
+    mobile approval is likely to matter a lot in practice.
+
+### 7.2 Notification loop
+
+- **FR-7** A long-running loop inside the Kanine process (the existing ReactPHP event
+  loop in the supervisor) receives events and decides which agents to wake.
+  ❓ The original ask said "a JavaScript loop". Kanine is PHP, and ReactPHP gives the
+  same Node-style non-blocking event loop. Did you mean that style of loop, or do you
+  specifically want a Node.js process? Recommendation: stay in PHP/ReactPHP unless
+  there's a strong reason.
+- **FR-8** Event sources in v1: chat messages/mentions, task changes, schedule ticks,
+  approval decisions. Later: inbound webhooks (new comment, new subscriber, post live,
+  metrics threshold).
+- **FR-9** **Debounce and batch:** several events for the same agent within a short
+  window (e.g. 30s) produce one wake with all of the events, not N wakes.
+- **FR-10** **One wake at a time per agent.** Events that arrive during a wake are
+  queued for the next one.
+- **FR-11** **Loop protection:** agent-to-agent mentions carry a hop count; a chain
+  stops after N hops (default 3) and pings a human. Each agent also has a cap on wakes
+  per hour.
+- **FR-12** A wake runs Claude Code headlessly (reusing `ClaudeRunner`) with: the
+  agent's system prompt, the triggering events, recent thread context, open tasks, and
+  pending approvals. The agent replies through a defined set of tools (§8.3), not by
+  free-form stdout parsing.
+- **FR-13** Wake status (queued / running / done / failed) is visible in the room.
+
+### 7.3 Scheduled routines
+
+- **FR-14** Each agent defines routines in config with a cron expression and timezone.
+- **FR-15** A routine fires a `schedule.tick` event into the same loop, so routines and
+  reactions share the same queueing, budget, and approval logic.
+- **FR-16** Missed runs (machine asleep or process down): ❓ catch up once on startup,
+  or skip? Recommendation: run once on startup if missed within the last N hours,
+  otherwise skip and note it in `#general`.
+- **FR-17** Each routine posts its result to a named channel, or says "nothing to do".
+- **FR-18** Humans can pause/resume a routine or run it now from chat (`/run social.daily`).
+
+### 7.4 Tasks
+
+- **FR-19** Agents and humans can create tasks, assign an owner, set a due date, and
+  link them to a thread.
+- **FR-20** Agents can pick up tasks assigned to them on their next wake.
+- **FR-21** Tasks assigned to a human show up in that human's queue and in the morning
+  brief.
+- **FR-22** ❓ **Where tasks live.** Options:
+  - (a) GitHub Issues with labels, which matches Kanine's existing "GitHub is the
+    source of truth" principle. Code-type tasks can flow to pups unchanged.
+  - (b) A local task store next to the chat database (faster, works offline, no API
+    rate limits, and doesn't clutter the repo with 30 "comment on these 5 posts"
+    issues a day).
+  - **Recommendation:** a hybrid. Short-lived operational tasks stay local. Anything
+    that needs code or a real deliverable becomes a GitHub issue, so pups can pick it
+    up.
+
+### 7.5 Approval gate and autonomy
+
+The core safety requirement of this PRD.
+
+- **FR-23** Every tool an agent can call has a **risk class**:
+
+  | Class | Meaning | Examples | Default |
+  |---|---|---|---|
+  | `read` | Reads data, no side effects | Fetch analytics, read files, web research | Allowed |
+  | `internal` | Changes our own private state | Draft a post, create a task, post in the chat room, write to a queue file | Allowed |
+  | `public` | Anyone outside can see it | Publish/schedule a social post, reply to a comment, publish a blog post, push to the live site | **Needs approval** |
+  | `external-contact` | Reaches a specific person | Send an email/DM to a lead or guest | **Needs approval** |
+  | `irreversible` / `spend` | Can't be undone or costs money | Delete content, buy ads, change billing | **Needs approval; cannot be auto-granted in v1** |
+
+- **FR-24** A gated action produces an **Approval Request** in `#approvals` (and the
+  originating thread) showing: the agent, why it wants to do this, exact content
+  (rendered preview), target (platform/account/recipient), timing, and anything
+  attached.
+- **FR-25** Humans can **Approve**, **Approve with edits** (edit the content, then
+  approve), **Reject with a reason** (the reason goes back to the agent), or
+  **Snooze**.
+- **FR-26** Approved actions execute exactly what was approved, byte for byte. If the
+  agent wants to change anything, that's a new request.
+- **FR-27** Unanswered requests expire after a configurable time (default: 72h, or
+  sooner if the content is time-sensitive) and the agent is told.
+- **FR-28** **Enforcement is in code, not in the prompt.** Agents never hold the
+  credentials for public tools. Public tools are only callable through the gate, which
+  checks for an approval or a matching grant before executing. An agent that "decides"
+  to skip approval simply can't.
+- **FR-29** **Autonomy grants:** a human can grant an agent permission for a
+  *specific* action scope, e.g.:
+  - "Social may schedule LinkedIn posts from the approved weekly batch without asking"
+  - "Social may reply to comments on our own posts, max 10/day, no links"
+  - "Growth may create leads in the CRM" (already `internal`)
+
+  Each grant has: agent, action type, scope constraints (platform, account, daily cap,
+  content rules), optional expiry, who granted it, and when.
+- **FR-30** Grants are created and revoked from chat (`/grant`, `/revoke`) and are
+  visible in one list. A global **pause all agents** kill switch stops every pending
+  and future action immediately.
+- **FR-31** Actions taken under a grant still post an "I did X under grant Y" message,
+  so the audit trail is complete and a human can spot problems.
+- **FR-32** ❓ Should grants be able to degrade automatically, e.g. a grant is revoked
+  if a human rejects or deletes something posted under it?
+
+### 7.6 Audit and observability
+
+- **FR-33** Append-only audit log of: wakes (trigger, cost, duration), tool calls, approval
+  requests and decisions, grant changes, and executed public actions (with the external
+  URL/ID of what was posted).
+- **FR-34** Per-agent token/cost tracking (extend the existing `UsageTracker`) with
+  daily budgets; an agent that hits its budget stops and posts a notice.
+
+---
+
+## 8. Technical Approach (initial thoughts)
+
+### 8.1 Fit with existing Kanine architecture
+
+| Existing piece | Reuse |
+|---|---|
+| ReactPHP event loop + `HttpServer` | Host the notification loop and the chat/approval API. |
+| `ClaudeRunner` | Run an agent wake headlessly. |
+| `QuestionStore` (pup asks, human answers) | Generalizes into chat threads + approval requests. |
+| `UsageTracker` | Per-agent budgets. |
+| Label → prompt files (`.kanine/labels/{label}/prompt.md`) | Same pattern for agents: `.kanine/agents/{agent}/prompt.md`. |
+| Pups | Agents can create code-type GitHub issues that pups then work. |
+
+### 8.2 Persistence
+
+Chat history, tasks, approvals, grants, and the audit log must survive restarts, which
+is a departure from Kanine's in-memory v1. Recommendation: **SQLite** (single file, no
+server, easy to back up). ❓ Agreed?
+
+### 8.3 How agents act
+
+Agents act through a small set of tools exposed to Claude Code (likely an MCP server
+provided by Kanine): `post_message`, `create_task`, `update_task`, `request_approval`,
+`read_thread`, `list_tasks`, plus the domain tools (social scheduling, analytics,
+lead creation). Risk classes are attached to the tool definitions. Public tools
+route through the gate (FR-28).
+
+### 8.4 Reusing the existing slash commands
+
+Agents work in the `blog.unleashedpodcasts.com` checkout and invoke the existing
+commands. Many of those commands are written to "walk Scott through" decisions
+interactively. ❓ They'll need a non-interactive mode where the "ask Scott" points become
+chat messages or approval requests. Decide whether to adapt each command or wrap them.
+
+### 8.5 Configuration sketch
+
+```yaml
+# .kanine/agents.yaml (illustrative)
+agents:
+  social:
+    display_name: Social
+    prompt: .kanine/agents/social/prompt.md
+    workdir: ../blog.unleashedpodcasts.com
+    subscribe:
+      mentions: true
+      channels: ["#social"]
+      events: ["post.published", "comment.received"]
+    routines:
+      - id: social.daily
+        cron: "40 7 * * 1-5"
+        timezone: America/Detroit   # ❓ confirm
+        run: "/linked-daily"
+        post_to: "#social"
+    budget:
+      daily_usd: 3.00
+      max_wakes_per_hour: 6
+    grants: []   # managed from chat, stored in the DB, not here
+```
+
+---
+
+## 9. Non-Functional Requirements
+
+- **Safety:** No public action without approval or a matching grant (enforced in code).
+  Credentials are only held by the gate. Kill switch takes effect within 5 seconds.
+- **Prompt injection:** Agents read untrusted content (comments, DMs, web pages, lead
+  research). That content must never be able to trigger public actions by itself. The
+  gate plus human approval is the main defense; approval cards should flag when the
+  triggering input came from an outside source.
+- **Reliability:** The loop runs for days; a failed wake doesn't kill the process; the
+  scheduler survives restarts.
+- **Cost:** Per-agent daily budgets; batching (FR-9) to avoid wake storms.
+- **Latency:** A mention wakes the agent within ~30s (after debounce).
+- **Privacy:** Lead and customer data stays local; agents don't post it in public channels.
+
+---
+
+## 10. Phased Roadmap (proposal)
+
+| Phase | Scope | Proves |
+|---|---|---|
+| **M0 — Chat core** | SQLite store, channels/threads/messages, CLI client (`kanine chat`), humans only. | Storage + API shape. |
+| **M1 — One agent, on demand** | Agent config, mention → wake → reply via tools. Strategist only. | Wake loop, tool contract. |
+| **M2 — Routines** | Scheduler, catch-up rules, routine output to channels. Strategist morning brief + Social daily lists (all `internal`, no gating needed yet). | Daily value with zero public risk. |
+| **M3 — Approval gate** | Risk classes, approval requests, approve/edit/reject, gated execution of one public tool (e.g. schedule a LinkedIn post via Zernio). | Human-in-the-loop end to end. |
+| **M4 — Tasks + more agents** | Tasks, agent-to-agent handoff with hop limits, Content/Video/Growth/Analyst agents. | Multi-agent collaboration. |
+| **M5 — Autonomy grants** | Grants, caps, auto-revoke, audit views. | Safe automation. |
+| **M6 — Mobile/remote approvals** | Web UI or Slack/Discord bridge. | Approving from anywhere. |
+
+---
+
+## 11. Success Metrics
+
+- Daily routines run without Scott starting them on ≥ 90% of days.
+- Median time from approval request to decision < 4h (and falling once mobile ships).
+- Approval rate of agent proposals (approved as-is vs edited vs rejected): a rising
+  "as-is" rate is the signal that grants are safe to give.
+- Zero public actions without an approval or grant (audited).
+- Hours/week Scott spends on routine marketing ops: ❓ baseline to measure from?
+
+---
+
+## 12. Risks
+
+| Risk | Mitigation |
+|---|---|
+| Agents post something off-brand or wrong | Default gating; voice rules in prompts; edit-before-approve. |
+| Approval fatigue: too many requests, Scott rubber-stamps | Batch requests (one card per weekly social batch, not seven); grants for low-risk repeat actions; track approval latency. |
+| Agent loops / runaway cost | Hop limits, wake caps, daily budgets, kill switch. |
+| Prompt injection via public content | Gate enforced in code; untrusted-source flag on approval cards. |
+| Scope creep into "build Slack" | Strict non-goals; bridge to an existing chat for mobile instead of building one. |
+| Kanine's focus blurs (coding board vs business automation) | ❓ See Q1 below. |
+
+---
+
+## 13. Open Questions (to work through together)
+
+1. **Where does this live?** Inside Kanine (same supervisor, new subsystem), a separate
+   package that depends on Kanine, or in the blog repo? It changes what Kanine *is*
+   (from "GitHub Issues Kanban for coding agents" toward "agent operations platform").
+2. **"JavaScript loop":** ReactPHP event loop (same style, already in Kanine), or an
+   actual Node.js process?
+3. **Chat client for v1:** TUI/CLI, local web UI, or Slack/Discord bridge? How much
+   does approving from a phone matter on day one?
+4. **Tasks:** GitHub Issues, local store, or hybrid?
+5. **First agents:** Which one or two give the most value first? (Suggested: Strategist
+   morning brief + Social daily lists.)
+6. **First public action to gate:** Which one action should M3 prove end to end?
+   (Suggested: scheduling a LinkedIn post through Zernio.)
+7. **Humans:** Just Scott in v1, or do other people need accounts/permissions?
+8. **Where does it run?** Laptop (sleeps → missed routines) or an always-on box?
+9. **Spend:** Confirm agents can never spend money in v1, even with approval.
+10. **Grant shape:** What's the first thing you'd actually want to hand off fully?
+    That tells us what the grant scopes need to express.
+
+---
+
+## 14. Glossary
+
+- **Wake** — one headless Claude Code run for an agent, triggered by one or more events.
+- **Gate** — the code path that every non-`internal` action goes through; it checks for
+  an approval or a grant before executing.
+- **Grant** — standing, scoped, revocable permission for an agent to take a class of
+  action without per-action approval.
