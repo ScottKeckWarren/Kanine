@@ -435,6 +435,10 @@ discord:
 
 ### 8.7 Shared bot: one Discord bot, many running Kanine instances
 
+**Decided: the relay ships in v1.** Instances talk to Discord only through the relay.
+Direct mode (§8.6) stays as an implementation of the same interface, for tests and
+for people who want to run a single instance.
+
 §8.6 assumes one Kanine process owns one bot. This section covers running the bot on
 shared infrastructure so several Kanine CLI instances (laptop + always-on box, one per
 project, or other people's installs) use the same bot.
@@ -550,7 +554,7 @@ durable queue, outbox and rate limiter); the instance ↔ relay WebSocket protoc
 
 | Phase | Scope | Proves |
 |---|---|---|
-| **M0 — Chat core + Discord bridge** | SQLite store, channels/threads/messages, Discord bot on the shared loop, `discord:setup`, two-way mirroring. Humans only. | Storage, bridge, and API shape. |
+| **M0 — Chat core + Discord relay** | SQLite store, channels/threads/messages, `kanine relay` (Gateway owner, interactions endpoint, routing, replay queue, outbox), instance ↔ relay protocol, `relay:link`, `discord:setup`, two-way mirroring. Humans only. | Storage, relay, protocol, and API shape. |
 | **M1 — One agent, on demand** | Agent config, mention → wake → reply via tools. Strategist only. | Wake loop, tool contract. |
 | **M2 — Routines** | Scheduler, catch-up rules, routine output to channels. Strategist morning brief + Social daily lists (all `internal`, no gating needed yet). | Daily value with zero public risk. |
 | **M3 — Approval gate** | Risk classes, approval cards with Discord buttons/modals, approve/edit/reject, gated execution of one public tool (e.g. schedule a LinkedIn post via Zernio). | Human-in-the-loop end to end. |
@@ -603,8 +607,9 @@ durable queue, outbox and rate limiter); the instance ↔ relay WebSocket protoc
 9. **Spend:** Confirm agents can never spend money in v1, even with approval.
 10. **Grant shape:** What's the first thing you'd actually want to hand off fully?
     That tells us what the grant scopes need to express.
-11. **Shared bot (§8.7):** only Scott's own instances (A), or other people's installs
-    too (B)? And does v1 need the relay, or does single-instance direct mode ship first?
+11. **Shared bot (§8.7):** the relay ships in v1 (decided). Still open: is it only for
+    Scott's own instances (A), or for other people's installs too (B, hosted
+    multi-tenant)? Where is the relay hosted?
 
 ---
 
